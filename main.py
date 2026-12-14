@@ -412,7 +412,7 @@ def home():
       </div>
     </div>
     <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
-      <button class="btn" id="runBtn" onclick="runSample()">Run Sample Audit</button>
+      <button class="btn" id="runBtn" onclick="runSample()" style="background:#1e293b; border:1px solid #334155; color:#cbd5e1;">Load Demo Dataset</button>
       <a id="dlBtn" class="btn btn-green" href="/audit/export-report" style="display:none;">Export Executive PDF Report</a>
     </div>
   </div>
@@ -511,7 +511,7 @@ async function runSample() {
     const data = await res.json();
     renderAudit(data);
   } finally {
-    btn.textContent = "Run Sample Audit";
+    btn.textContent = "Load Demo Dataset";
     btn.disabled = false;
   }
 }
