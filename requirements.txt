@@ -1,1 +1,9 @@
+fastapi
+uvicorn
+pandas
+pydantic
+python-multipart
 fpdf2
+pillow
+pillow-heif
+pypdf
