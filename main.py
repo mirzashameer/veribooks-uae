@@ -1,173 +1,16 @@
-import os
-import io
-import json
-from datetime import datetime
-import pandas as pd
 import io
 import re
-from typing import List
-from fastapi import UploadFile, File
-from pypdf import PdfReader
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from datetime import datetime
+from typing import List, Optional
+import pandas as pd
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, Response
 from fpdf import FPDF
-from pydantic import BaseModel, Field
-from google import genai
-from google.genai import types
+from pypdf import PdfReader
 
-app = FastAPI(title="VeriBooks UAE — Automated Pre-Audit & Corporate Compliance Engine")
+app = FastAPI(title="VeriBooks UAE - Pre-Audit & Tax Readiness Engine")
 
-LAST_AUDIT_REPORT: dict = {}
-
-class ExecutiveMemo(BaseModel):
-    audit_opinion: str = Field(description="'PASS - Audit Ready', 'QUALIFIED - Remediation Required', or 'HIGH RISK - Immediate Action Needed'")
-    executive_summary: str = Field(description="3-4 sentence CFO-level summary of UAE FTA VAT, Corporate Tax, and internal control exposure in AED.")
-    top_recommendations: list[str] = Field(description="3 concrete remediation steps before statutory external audit or FTA filing.")
-
-def run_audit_checks(gl_df: pd.DataFrame, bank_df: pd.DataFrame, company_name: str) -> dict:
-    findings = []
-    total_exposure_aed = 0.0
-
-    # 1. UAE Revenue & Tax Threshold Audit (AED 375,000 VAT & 9% Corporate Tax)
-    sales_df = gl_df[gl_df["type"].str.lower() == "sales"]
-    total_revenue = float(sales_df["net_aed"].sum())
-    if total_revenue > 375000:
-        taxable_profit_est = max(0.0, total_revenue - float(gl_df[gl_df["type"].str.lower() == "expense"]["net_aed"].sum()))
-        est_corp_tax = round(max(0.0, taxable_profit_est - 375000) * 0.09, 2)
-        findings.append({
-            "rule_id": "UAE-TAX-01",
-            "category": "UAE VAT & 9% Corporate Tax Threshold",
-            "severity": "MEDIUM",
-            "exposure_aed": est_corp_tax,
-            "details": f"Audited revenue (AED {total_revenue:,.2f}) exceeds the AED 375,000 mandatory UAE VAT registration & 0% Corporate Tax threshold. Ensure FTA Corporate Tax registration and quarterly VAT filing readiness."
-        })
-
-    # 2. FTA Input VAT & 15-Digit TRN Compliance Check
-    expenses_df = gl_df[gl_df["type"].str.lower() == "expense"]
-    for _, row in expenses_df.iterrows():
-        trn = str(row.get("trn", "")).strip()
-        vat_claimed = float(row.get("vat_aed", 0))
-        net_amt = float(row.get("net_aed", 0))
-        expected_vat = round(net_amt * 0.05, 2)
-
-        if vat_claimed > 0 and (len(trn) != 15 or not trn.startswith("10")):
-            findings.append({
-                "rule_id": "FTA-TRN-02",
-                "category": "Invalid / Missing Supplier TRN",
-                "severity": "HIGH",
-                "exposure_aed": vat_claimed,
-                "details": f"{row['entry_id']} ({row['party_name']}): Claimed AED {vat_claimed:,.2f} input VAT without a valid 15-digit UAE TRN ('{trn}'). Disallowed under UAE FTA rules."
-            })
-            total_exposure_aed += vat_claimed
-
-        if vat_claimed > 0 and abs(vat_claimed - expected_vat) > 0.05:
-            diff = round(abs(vat_claimed - expected_vat), 2)
-            findings.append({
-                "rule_id": "FTA-VAT-03",
-                "category": "5% UAE VAT Math Mismatch",
-                "severity": "HIGH",
-                "exposure_aed": diff,
-                "details": f"{row['entry_id']} ({row['party_name']}): Recorded VAT AED {vat_claimed:,.2f} vs expected 5% VAT AED {expected_vat:,.2f} (Variance: AED {diff:,.2f})."
-            })
-            total_exposure_aed += diff
-
-    # 3. Duplicate Vendor Payment Detection
-    dups = expenses_df[expenses_df.duplicated(subset=["party_name", "gross_aed"], keep="first")]
-    for _, row in dups.iterrows():
-        amt = float(row["gross_aed"])
-        findings.append({
-            "rule_id": "CTRL-DUP-04",
-            "category": "Duplicate Vendor Disbursement",
-            "severity": "HIGH",
-            "exposure_aed": amt,
-            "details": f"{row['entry_id']} ({row['party_name']}): Potential duplicate payment of AED {amt:,.2f} posted on {row['date']}."
-        })
-        total_exposure_aed += amt
-
-    # 4. Split-Invoice Approval Bypass Detection (< AED 5,000 threshold)
-    same_day_vendor = expenses_df.groupby(["date", "party_name"]).agg(count=("entry_id", "count"), total_gross=("gross_aed", "sum")).reset_index()
-    for _, grp in same_day_vendor.iterrows():
-        if grp["count"] > 1 and grp["total_gross"] > 5000:
-            findings.append({
-                "rule_id": "CTRL-SPL-05",
-                "category": "Split-Invoice Approval Bypass",
-                "severity": "MEDIUM",
-                "exposure_aed": float(grp["total_gross"]),
-                "details": f"{grp['party_name']} on {grp['date']}: {grp['count']} split bills totaling AED {grp['total_gross']:,.2f} just under the AED 5,000 approval limit."
-            })
-            total_exposure_aed += float(grp["total_gross"])
-
-    # 5. Weekend / Out-of-Hours Round-Number Override Check
-    for _, row in gl_df.iterrows():
-        if str(row.get("day_of_week", "")) in ["Saturday", "Sunday"] and float(row["gross_aed"]) >= 10000 and float(row["gross_aed"]) % 1000 == 0:
-            amt = float(row["gross_aed"])
-            findings.append({
-                "rule_id": "FRD-WKD-06",
-                "category": "Weekend Round-Number Manual Entry",
-                "severity": "HIGH",
-                "exposure_aed": amt,
-                "details": f"{row['entry_id']} ({row['party_name']}): Round-sum AED {amt:,.2f} posted on {row['day_of_week']} by {row.get('posted_by', 'Unknown')}."
-            })
-            total_exposure_aed += amt
-
-    # 6. Bank-to-Ledger Cash Reconciliation Variance
-    gl_net_cash = float(sales_df["gross_aed"].sum()) - float(expenses_df["gross_aed"].sum())
-    bank_net_cash = float(bank_df["amount_aed"].sum())
-    cash_variance = round(abs(gl_net_cash - bank_net_cash), 2)
-    if cash_variance > 0.05:
-        findings.append({
-            "rule_id": "BANK-REC-07",
-            "category": "Unreconciled Bank-to-Ledger Cash Variance",
-            "severity": "MEDIUM",
-            "exposure_aed": cash_variance,
-            "details": f"GL Net Cash (AED {gl_net_cash:,.2f}) differs from ENBD Bank Statement Net (AED {bank_net_cash:,.2f}) by AED {cash_variance:,.2f} (e.g. unposted bank fees)."
-        })
-        total_exposure_aed += cash_variance
-
-    memo = None
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
-        try:
-            client = genai.Client(api_key=api_key)
-            prompt = f"""
-            You are a Senior Internal Auditor in Dubai preparing a Pre-Audit & UAE FTA Tax Readiness Report for {company_name}.
-            Total Revenue: AED {total_revenue:,.2f}. Total Flagged Risk Exposure: AED {total_exposure_aed:,.2f}.
-            Findings JSON: {json.dumps(findings)}
-            Provide a concise, authoritative executive audit opinion and 3 remediation steps aligned with UAE Federal Tax Authority (FTA) and statutory external audit standards.
-            """
-            resp = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ExecutiveMemo,
-                ),
-            )
-            memo = json.loads(resp.text)
-        except Exception:
-            memo = None
-
-    if not memo:
-        memo = {
-            "audit_opinion": "HIGH RISK - Immediate Action Needed",
-            "executive_summary": f"VeriBooks UAE pre-audit testing for {company_name} identified {len(findings)} internal control and UAE FTA compliance exceptions totaling AED {total_exposure_aed:,.2f} in exposure. Immediate remediation is required prior to statutory external audit sign-off.",
-            "top_recommendations": [
-                "Disallow input VAT claims lacking valid 15-digit UAE TRNs and enforce automated 5% VAT validation.",
-                "Implement duplicate invoice blocking and aggregate same-day vendor spend against the AED 5,000 approval threshold.",
-                "Reconcile monthly Emirates NBD bank fees into the General Ledger prior to period close."
-            ]
-        }
-
-    return {
-        "company_name": company_name,
-        "audit_date": datetime.now().strftime("%d-%m-%Y_%H-%M-%S"),
-        "display_date": datetime.now().strftime("%d-%m-%Y %H:%M"),
-        "total_revenue_aed": round(total_revenue, 2),
-        "total_exposure_aed": round(total_exposure_aed, 2),
-        "findings_count": len(findings),
-        "memo": memo,
-        "findings": findings,
-    }
+LAST_AUDIT_REPORT = None
 
 STATUTORY_PILLARS = [
     ("1. Corporate & Legal", ["license", "moa", "aoa", "incorporation", "ubo", "ejari", "passport", "emirates_id", "share"]),
@@ -179,7 +22,7 @@ STATUTORY_PILLARS = [
     ("7. Audit Closing & Confirmations", ["confirmation", "representation", "closing", "audit_letter"])
 ]
 
-def evaluate_statutory_readiness(filenames):
+def evaluate_statutory_readiness(filenames: List[str]):
     lower_names = [fn.lower() for fn in filenames]
     results = []
     covered = 0
@@ -196,26 +39,240 @@ def evaluate_statutory_readiness(filenames):
     score = round((covered / len(STATUTORY_PILLARS)) * 100)
     return results, score
 
+def run_audit_rules(gl: pd.DataFrame, bank: Optional[pd.DataFrame] = None):
+    findings = []
+    rev_mask = gl["account_type"].astype(str).str.lower() == "revenue"
+    total_revenue = round(float(gl.loc[rev_mask, "credit_aed"].sum() - gl.loc[rev_mask, "debit_aed"].sum()), 2)
+
+    if total_revenue > 375000:
+        findings.append({
+            "rule_id": "UAE-TAX-01",
+            "severity": "MEDIUM",
+            "category": "UAE VAT & 9% Corporate Tax Threshold",
+            "exposure_aed": 0.0,
+            "details": f"Audited revenue (AED {total_revenue:,.2f}) exceeds the AED 375,000 mandatory UAE VAT registration & 0% Corporate Tax threshold. Ensure FTA Corporate Tax registration and quarterly VAT filing readiness."
+        })
+
+    if "vat_aed" in gl.columns and "supplier_trn" in gl.columns:
+        vat_claims = gl[gl["vat_aed"] > 0]
+        for _, row in vat_claims.iterrows():
+            trn = str(row.get("supplier_trn", "")).strip()
+            digits = "".join(ch for ch in trn if ch.isdigit())
+            if not (len(digits) == 15 and digits.startswith("10")):
+                findings.append({
+                    "rule_id": "FTA-TRN-02",
+                    "severity": "HIGH",
+                    "category": "Invalid / Missing Supplier TRN",
+                    "exposure_aed": round(float(row["vat_aed"]), 2),
+                    "details": f"{row.get('entry_id', 'ENTRY')} ({row.get('vendor_or_party', 'Unknown')}): Claimed AED {row['vat_aed']:,.2f} input VAT without a valid 15-digit UAE TRN ('{trn}'). Disallowed under UAE FTA rules."
+                })
+
+            net_amt = max(float(row.get("debit_aed", 0)), float(row.get("credit_aed", 0)))
+            expected_vat = round(net_amt * 0.05, 2)
+            actual_vat = round(float(row["vat_aed"]), 2)
+            if abs(actual_vat - expected_vat) > 0.50:
+                findings.append({
+                    "rule_id": "FTA-VAT-03",
+                    "severity": "HIGH",
+                    "category": "5% UAE VAT Math Mismatch",
+                    "exposure_aed": round(abs(actual_vat - expected_vat), 2),
+                    "details": f"{row.get('entry_id', 'ENTRY')} ({row.get('vendor_or_party', 'Unknown')}): Recorded VAT AED {actual_vat:,.2f} vs expected 5% VAT AED {expected_vat:,.2f} (Variance: AED {abs(actual_vat - expected_vat):,.2f})."
+                })
+
+    if {"vendor_or_party", "debit_aed", "date"}.issubset(gl.columns):
+        exp = gl[gl["debit_aed"] > 0].copy()
+        dups = exp[exp.duplicated(subset=["vendor_or_party", "debit_aed"], keep="first")]
+        for _, row in dups.iterrows():
+            findings.append({
+                "rule_id": "CTRL-DUP-04",
+                "severity": "HIGH",
+                "category": "Duplicate Vendor Disbursement",
+                "exposure_aed": round(float(row["debit_aed"]), 2),
+                "details": f"{row.get('entry_id', 'ENTRY')} ({row['vendor_or_party']}): Potential duplicate payment of AED {row['debit_aed']:,.2f} posted on {row['date']}."
+            })
+
+        grouped = exp.groupby(["vendor_or_party", "date"])["debit_aed"].agg(["count", "sum", "max"]).reset_index()
+        splits = grouped[(grouped["count"] >= 2) & (grouped["max"] < 5000) & (grouped["sum"] >= 5000)]
+        for _, row in splits.iterrows():
+            findings.append({
+                "rule_id": "CTRL-SPL-05",
+                "severity": "MEDIUM",
+                "category": "Split-Invoice Approval Bypass",
+                "exposure_aed": round(float(row["sum"]), 2),
+                "details": f"{row['vendor_or_party']} on {row['date']}: {int(row['count'])} split bills totaling AED {row['sum']:,.2f} just under the AED 5,000 approval limit."
+            })
+
+        for _, row in exp.iterrows():
+            try:
+                dt = pd.to_datetime(row["date"])
+                if dt.weekday() == 6 and float(row["debit_aed"]) >= 10000 and float(row["debit_aed"]) % 1000 == 0:
+                    findings.append({
+                        "rule_id": "FRD-WKD-06",
+                        "severity": "HIGH",
+                        "category": "Weekend Round-Number Manual Entry",
+                        "exposure_aed": round(float(row["debit_aed"]), 2),
+                        "details": f"{row.get('entry_id', 'ENTRY')} ({row['vendor_or_party']}): Round-sum AED {row['debit_aed']:,.2f} posted on Sunday by {row.get('posted_by', 'Manual')}."
+                    })
+            except Exception:
+                pass
+
+    if bank is not None and "account_name" in gl.columns and {"credit_aed", "debit_aed"}.issubset(bank.columns):
+        cash_mask = gl["account_name"].astype(str).str.contains("Cash|Bank", case=False, na=False)
+        gl_cash = round(float(gl.loc[cash_mask, "debit_aed"].sum() - gl.loc[cash_mask, "credit_aed"].sum()), 2)
+        bank_net = round(float(bank["credit_aed"].sum() - bank["debit_aed"].sum()), 2)
+        diff = round(abs(gl_cash - bank_net), 2)
+        if diff > 1.0:
+            findings.append({
+                "rule_id": "BANK-REC-07",
+                "severity": "MEDIUM",
+                "category": "Unreconciled Bank-to-Ledger Cash Variance",
+                "exposure_aed": diff,
+                "details": f"GL Net Cash (AED {gl_cash:,.2f}) differs from Bank Statement Net (AED {bank_net:,.2f}) by AED {diff:,.2f} (e.g. unposted bank fees)."
+            })
+
+    return findings, total_revenue
+
 @app.post("/audit/sample")
-def audit_sample_company():
+def audit_sample():
     global LAST_AUDIT_REPORT
-    gl_df = pd.read_csv("sample_data/general_ledger.csv")
-    bank_df = pd.read_csv("sample_data/bank_statement.csv")
-    LAST_AUDIT_REPORT = run_audit_checks(gl_df, bank_df, "Al Qusais Technical & Trading LLC (Sample)")
+    gl = pd.read_csv("sample_data/general_ledger.csv")
+    bank = pd.read_csv("sample_data/bank_statement.csv")
+    findings, total_revenue = run_audit_rules(gl, bank)
+    total_exposure = round(sum(f["exposure_aed"] for f in findings), 2)
+    checklist, score = evaluate_statutory_readiness(["general_ledger.csv", "bank_statement.csv"])
+    now = datetime.now()
+    LAST_AUDIT_REPORT = {
+        "company_name": "Al Qusais Technical & Trading LLC (Sample)",
+        "audit_date": now.strftime("%d-%m-%Y_%H-%M-%S"),
+        "display_date": now.strftime("%d-%m-%Y %H:%M"),
+        "total_revenue_aed": total_revenue,
+        "total_exposure_aed": total_exposure,
+        "findings": findings,
+        "statutory_checklist": checklist,
+        "readiness_score": score,
+        "memo": {
+            "audit_opinion": "HIGH RISK - Immediate Action Needed",
+            "executive_summary": f"Al Qusais Technical & Trading LLC exhibits a total flagged risk exposure of AED {total_exposure:,.2f} against an audited revenue of AED {total_revenue:,.2f}, which breaches the AED 375,000 mandatory UAE VAT and Corporate Tax thresholds.",
+            "top_recommendations": [
+                "Complete mandatory UAE FTA Corporate Tax and VAT registrations immediately given that revenue exceeds the AED 375,000 threshold.",
+                "Reverse invalid input VAT claims without valid 15-digit UAE TRNs, correct 5% VAT math mismatches, and investigate duplicate vendor disbursements.",
+                "Strengthen internal controls over manual journal entries, restricting weekend round-number postings and resolving bank-to-ledger cash variances."
+            ]
+        }
+    }
     return LAST_AUDIT_REPORT
 
 @app.post("/audit/upload")
 async def audit_uploaded_files(
-    company_name: str = "UAE Client Entity LLC",
-    gl_file: UploadFile = File(...),
-    bank_file: UploadFile = File(...)
+    company_name: str = Form("Client Uploaded Entity"),
+    files: List[UploadFile] = File(...)
 ):
     global LAST_AUDIT_REPORT
-    gl_bytes = await gl_file.read()
-    bank_bytes = await bank_file.read()
-    gl_df = pd.read_csv(io.BytesIO(gl_bytes))
-    bank_df = pd.read_csv(io.BytesIO(bank_bytes))
-    LAST_AUDIT_REPORT = run_audit_checks(gl_df, bank_df, company_name)
+    if not files or len(files) < 1:
+        raise HTTPException(status_code=400, detail="Please upload at least 1 file.")
+    if len(files) > 10:
+        raise HTTPException(status_code=400, detail=f"Maximum 10 files allowed per batch (received {len(files)}).")
+
+    findings = []
+    total_revenue = 0.0
+    gl_df = None
+    bank_df = None
+    doc_count = 0
+    filenames = []
+
+    for f in files:
+        fname = f.filename or "uploaded_file"
+        filenames.append(fname)
+        raw = await f.read()
+        lower = fname.lower()
+
+        if lower.endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(raw))
+            cols = {c.lower() for c in df.columns}
+            if {"account_type", "credit_aed", "debit_aed"}.issubset(cols) or "supplier_trn" in cols:
+                gl_df = df
+            elif "balance_aed" in cols or "statement_date" in cols or ("debit_aed" in cols and "credit_aed" in cols):
+                bank_df = df
+            else:
+                doc_count += 1
+                findings.append({
+                    "rule_id": f"DOC-CSV-{doc_count:02d}",
+                    "severity": "LOW",
+                    "category": "Custom Ledger / Schedule Ingested",
+                    "exposure_aed": 0.0,
+                    "details": f"{fname}: Ingested {len(df)} rows for pre-audit review."
+                })
+        elif lower.endswith(".pdf"):
+            doc_count += 1
+            try:
+                reader = PdfReader(io.BytesIO(raw))
+                text = "\n".join(page.extract_text() or "" for page in reader.pages)
+                trns = re.findall(r"\b10\d{13}\b", text)
+                amounts = [float(x.replace(",", "")) for x in re.findall(r"(?:AED|TOTAL|AMOUNT)[:\s]*([0-9,]+\.\d{2})", text, re.I)]
+                est_val = max(amounts) if amounts else 0.0
+                if not trns and any(k in lower for k in ["invoice", "vat", "bill", "receipt"]):
+                    findings.append({
+                        "rule_id": f"FTA-DOC-{doc_count:02d}",
+                        "severity": "HIGH",
+                        "category": "Missing 15-Digit UAE TRN in Uploaded Tax Document",
+                        "exposure_aed": round(est_val * 0.05, 2),
+                        "details": f"{fname}: No valid 15-digit UAE FTA TRN (10x series) detected in PDF text."
+                    })
+                else:
+                    findings.append({
+                        "rule_id": f"FTA-DOC-{doc_count:02d}",
+                        "severity": "LOW",
+                        "category": "Statutory / Tax PDF Document Verified",
+                        "exposure_aed": 0.0,
+                        "details": f"{fname}: Ingested cleanly ({len(reader.pages)} page(s){', TRN ' + trns[0] if trns else ''})."
+                    })
+            except Exception:
+                findings.append({
+                    "rule_id": f"FTA-DOC-{doc_count:02d}",
+                    "severity": "LOW",
+                    "category": "PDF Document Logged",
+                    "exposure_aed": 0.0,
+                    "details": f"{fname}: PDF file logged into statutory audit binder."
+                })
+        else:
+            doc_count += 1
+            findings.append({
+                "rule_id": f"IMG-DOC-{doc_count:02d}",
+                "severity": "MEDIUM",
+                "category": "Scanned Receipt / Document Image Logged",
+                "exposure_aed": 0.0,
+                "details": f"{fname}: Image attachment logged for substantive vouching & TRN verification."
+            })
+
+    if gl_df is not None:
+        gl_findings, total_revenue = run_audit_rules(gl_df, bank_df)
+        findings = gl_findings + findings
+
+    total_exposure = round(sum(x["exposure_aed"] for x in findings), 2)
+    high_count = sum(1 for x in findings if x["severity"] == "HIGH")
+    opinion = "HIGH RISK - Immediate Action Needed" if high_count >= 2 or total_exposure >= 10000 else ("MODERATE RISK - Remediation Advised" if high_count == 1 or total_exposure > 0 else "CLEAN - Audit Ready")
+    checklist, score = evaluate_statutory_readiness(filenames)
+
+    now = datetime.now()
+    LAST_AUDIT_REPORT = {
+        "company_name": company_name.strip() or "Client Uploaded Entity",
+        "audit_date": now.strftime("%d-%m-%Y_%H-%M-%S"),
+        "display_date": now.strftime("%d-%m-%Y %H:%M"),
+        "total_revenue_aed": total_revenue,
+        "total_exposure_aed": total_exposure,
+        "findings": findings,
+        "statutory_checklist": checklist,
+        "readiness_score": score,
+        "memo": {
+            "audit_opinion": opinion,
+            "executive_summary": f"{company_name} submitted {len(files)} file(s) for automated UAE pre-audit inspection. Audited revenue totaled AED {total_revenue:,.2f} with AED {total_exposure:,.2f} in flagged compliance or control exposure across {len(findings)} item(s) and {score}% statutory document readiness.",
+            "top_recommendations": [
+                "Ensure all 7 UAE Statutory Audit document pillars (Corporate/Legal, Ledgers, Banking, Tax/FTA, Sales/Purchases, WPS Payroll, Confirmations) are complete prior to external audit.",
+                "Verify every tax invoice claiming 5% input VAT displays a valid 15-digit UAE FTA TRN (10x series).",
+                "Reconcile General Ledger cash balances against corporate bank statements prior to quarterly VAT and Corporate Tax filings."
+            ]
+        }
+    }
     return LAST_AUDIT_REPORT
 
 @app.get("/audit/export-report")
@@ -232,7 +289,6 @@ def export_pdf_report():
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
-    # Header Banner
     pdf.set_fill_color(15, 23, 42)
     pdf.rect(0, 0, 210, 34, "F")
     pdf.set_text_color(255, 255, 255)
@@ -301,165 +357,187 @@ def export_pdf_report():
     )
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard():
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <title>VeriBooks UAE — Automated Pre-Audit & Corporate Compliance Engine</title>
-        <style>
-            body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #090d16; color: #e2e8f0; margin: 0; padding: 32px; }
-            .container { max-width: 1080px; margin: auto; }
-            .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 18px; margin-bottom: 24px; }
-            .brand { display: flex; align-items: center; gap: 10px; }
-            .logo-badge { background: linear-gradient(135deg, #0ea5e9, #10b981); color: #090d16; font-weight: 800; padding: 6px 10px; border-radius: 8px; font-size: 14px; }
-            h1 { margin: 0; font-size: 24px; color: #f8fafc; letter-spacing: -0.3px; }
-            .sub { color: #94a3b8; font-size: 13px; margin-top: 4px; }
-            .btn { background: #0284c7; color: white; border: none; padding: 11px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 14px; }
-            .btn:hover { background: #0369a1; }
-            .btn-green { background: #059669; text-decoration: none; display: inline-block; }
-            .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
-            .card { background: #111827; border: 1px solid #1f2937; padding: 18px; border-radius: 10px; }
-            .card-label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }
-            .card-val { font-size: 22px; font-weight: 700; margin-top: 6px; color: #f8fafc; }
-            .memo-box { background: #111827; border-left: 4px solid #f59e0b; padding: 18px; border-radius: 8px; margin-bottom: 24px; }
-            table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 10px; overflow: hidden; }
-            th, td { padding: 13px 15px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 13.5px; }
-            th { background: #1e293b; color: #94a3b8; font-size: 12px; text-transform: uppercase; }
-            .badge { padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; white-space: nowrap; display: inline-block; }
-            .HIGH { background: #7f1d1d; color: #fca5a5; }
-            .MEDIUM { background: #78350f; color: #fcd34d; }
-            .disclaimer { margin-top: 20px; font-size: 12px; color: #64748b; }
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <div class="header">
-                <div>
-                    <div class="brand">
-                        <span class="logo-badge">VB</span>
-                        <h1>VeriBooks UAE</h1>
-                    </div>
-                    <div class="sub">Automated Pre-Audit, Fraud Control & UAE FTA Compliance Engine (5% VAT • 9% Corporate Tax)</div>
-                </div>
-                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-                    <button class="btn" id="runBtn" onclick="runSample()">Run Sample Audit</button>
-                    <a id="dlBtn" class="btn btn-green" href="/audit/export-report" style="display:none;">Export Executive PDF Report</a>
-                </div>
-            </div>
+def home():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VeriBooks UAE | Enterprise Pre-Audit & Tax Readiness</title>
+<style>
+  * { box-sizing: border-box; }
+  body { background:#080d1a; color:#f8fafc; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; margin:0; padding:32px 40px; font-size:15px; }
+  .container { max-width:1540px; width:100%; margin:0 auto; }
+  .topbar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:18px; padding-bottom:24px; border-bottom:1px solid #1e293b; margin-bottom:28px; }
+  .brand { display:flex; align-items:center; gap:16px; }
+  .logo { background:linear-gradient(135deg,#0284c7,#2563eb); color:#fff; font-weight:800; padding:12px 16px; border-radius:12px; font-size:20px; letter-spacing:0.03em; box-shadow:0 4px 14px rgba(2,132,199,0.35); }
+  .title { font-size:26px; font-weight:800; letter-spacing:-0.02em; }
+  .subtitle { font-size:14.5px; color:#94a3b8; margin-top:3px; }
+  .btn { background:#0284c7; color:#fff; border:none; padding:13px 22px; border-radius:10px; font-weight:700; font-size:14.5px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:8px; transition:all 0.15s ease; }
+  .btn:hover { transform:translateY(-1px); filter:brightness(1.08); }
+  .btn-green { background:#10b981; color:#042f1e; }
+  .btn-primary { background:#2563eb; }
+  .upload-panel { background:#0f172a; border:1px solid #1e293b; border-radius:14px; padding:22px 26px; margin-bottom:28px; box-shadow:0 8px 24px rgba(0,0,0,0.25); }
+  .upload-title { font-size:15px; font-weight:700; color:#e2e8f0; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+  .upload-row { display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  .upload-row input[type=text] { background:#080d1a; border:1px solid #334155; color:#f8fafc; padding:13px 16px; border-radius:10px; font-size:14.5px; width:280px; }
+  .upload-row input[type=file] { flex:1; background:#080d1a; border:1px dashed #3b82f6; color:#cbd5e1; padding:11px 16px; border-radius:10px; font-size:14.5px; min-width:300px; cursor:pointer; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:20px; margin-bottom:28px; }
+  @media (max-width: 900px) { .grid { grid-template-columns:1fr; } body { padding:20px; } }
+  .card { background:#0f172a; border:1px solid #1e293b; border-radius:14px; padding:24px 26px; }
+  .label { font-size:12px; letter-spacing:0.07em; color:#94a3b8; text-transform:uppercase; font-weight:700; }
+  .val { font-size:30px; font-weight:800; margin-top:10px; }
+  .memo { background:#0f172a; border:1px solid #334155; border-left:5px solid #f59e0b; border-radius:14px; padding:24px 28px; margin-bottom:28px; display:none; }
+  .checklist-panel { display:none; background:#0f172a; border:1px solid #1e293b; border-radius:14px; padding:24px 26px; margin-bottom:28px; }
+  .checklist-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:12px; margin-top:14px; }
+  table { width:100%; border-collapse:collapse; background:#0f172a; border-radius:14px; overflow:hidden; border:1px solid #1e293b; font-size:14.5px; }
+  th { background:#1e293b; color:#cbd5e1; text-align:left; padding:15px 18px; font-size:12px; letter-spacing:0.06em; text-transform:uppercase; }
+  td { padding:16px 18px; border-top:1px solid #1e293b; vertical-align:top; line-height:1.5; }
+  tr:hover td { background:rgba(30,41,59,0.35); }
+  .badge { padding:5px 11px; border-radius:6px; font-size:12px; font-weight:700; display:inline-block; white-space:nowrap; }
+  .HIGH { background:#7f1d1d; color:#fecaca; }
+  .MEDIUM { background:#78350f; color:#fde68a; }
+  .LOW { background:#064e3b; color:#a7f3d0; }
+  .footer { margin-top:22px; font-size:13px; color:#64748b; line-height:1.5; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">VB</div>
+      <div>
+        <div class="title">VeriBooks UAE</div>
+        <div class="subtitle">Automated Pre-Audit, Internal Control &amp; UAE FTA Tax Readiness Engine (5% VAT &bull; 9% Corporate Tax)</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <button class="btn" id="runBtn" onclick="runSample()">Run Sample Audit</button>
+      <a id="dlBtn" class="btn btn-green" href="/audit/export-report" style="display:none;">Export Executive PDF Report</a>
+    </div>
+  </div>
 
-            <div class="cards">
-                <div class="card"><div class="card-label">Audited Period Revenue</div><div class="card-val" id="revVal">—</div></div>
-                <div class="card"><div class="card-label">Flagged Financial & Tax Exposure</div><div class="card-val" id="expVal" style="color:#f87171;">—</div></div>
-                <div class="card"><div class="card-label">VeriBooks Readiness Opinion</div><div class="card-val" id="opVal" style="font-size:16px;">Ready to Scan</div></div>
-            </div>
+  <div class="upload-panel">
+    <div class="upload-title">
+      <span>Upload Client Financial &amp; Statutory Audit Files (Minimum 1, Maximum 10 Files per Batch)</span>
+      <span style="font-size:12.5px; color:#94a3b8; font-weight:500;">Accepted: General Ledger (.csv), Bank Statements (.csv), Tax Invoices &amp; Statutory Docs (.pdf, .jpg, .png, .webp, .heic)</span>
+    </div>
+    <div class="upload-row">
+      <input type="text" id="entityInput" placeholder="Company / Entity Name (Optional)" />
+      <input type="file" id="auditFiles" accept=".csv,.pdf,.jpg,.jpeg,.png,.webp,.heic" multiple />
+      <button class="btn btn-primary" id="uploadAuditBtn" onclick="runCustomUpload()">Upload &amp; Audit (1–10 Files)</button>
+    </div>
+  </div>
 
-            <div class="memo-box" id="memoBox" style="display:none;">
-                <strong style="color:#fbbf24;">Executive Internal Audit & Tax Readiness Opinion</strong>
-                <p id="memoText" style="line-height:1.55; margin:8px 0;"></p>
-                <ul id="recList" style="margin:8px 0 0 18px; color:#cbd5e1; font-size:13.5px;"></ul>
-            </div>
+  <div class="grid">
+    <div class="card"><div class="label">Audited Period Revenue</div><div class="val" id="revVal">&mdash;</div></div>
+    <div class="card"><div class="label">Flagged Financial &amp; Tax Exposure</div><div class="val" id="expVal" style="color:#f87171;">&mdash;</div></div>
+    <div class="card"><div class="label">VeriBooks Readiness Opinion</div><div class="val" id="opVal" style="font-size:21px; padding-top:5px;">Ready to Scan</div></div>
+  </div>
 
-                    <div id="checklistBox" style="display:none; background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px; margin-bottom:18px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                <strong style="color:#38bdf8; font-size:14px;">UAE Statutory Audit Document Readiness (7-Pillar Checklist)</strong>
-                <span id="readinessBadge" style="background:#1e293b; color:#f8fafc; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700;"></span>
-            </div>
-            <div id="checklistGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px; font-size:12.5px;"></div>
-        </div>
-        <table>
-                <thead>
-                    <tr>
-                        <th>Control ID</th>
-                        <th>Severity</th>
-                        <th>Audit & Compliance Domain</th>
-                        <th>Exposure (AED)</th>
-                        <th>Audit Finding & Ledger Evidence</th>
-                    </tr>
-                </thead>
-                <tbody id="findingsBody">
-                    <tr><td colspan="5" style="text-align:center; color:#64748b; padding:28px;">Click <b>Run Pre-Audit Scan</b> to execute 7 automated UAE FTA compliance, bank reconciliation & fraud control tests.</td></tr>
-                </tbody>
-            </table>
+  <div class="memo" id="memoBox">
+    <div style="font-weight:700; font-size:16px; color:#fbbf24; margin-bottom:8px;">Executive Internal Audit &amp; Tax Readiness Opinion</div>
+    <div id="memoText" style="font-size:15px; line-height:1.6; color:#e2e8f0;"></div>
+    <ul id="recList" style="margin:12px 0 0 20px; font-size:14.5px; color:#cbd5e1; line-height:1.6;"></ul>
+  </div>
 
-            <div class="disclaimer">
-                Compliance Notice: VeriBooks UAE generates an Internal Pre-Audit & Tax Readiness Report for management review. Official statutory financial audits in the UAE must be signed and stamped by a UAE Ministry of Economy-licensed auditor.
-            </div>
-        </div>
+  <div class="checklist-panel" id="checklistBox">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      <strong style="color:#38bdf8; font-size:16px;">UAE Statutory Audit Document Readiness (7-Pillar Checklist)</strong>
+      <span id="readinessBadge" style="background:#1e293b; color:#f8fafc; padding:6px 14px; border-radius:999px; font-size:13px; font-weight:700;"></span>
+    </div>
+    <div class="checklist-grid" id="checklistGrid"></div>
+  </div>
 
-        <script>
-                    async function runCustomUpload() {
-            const input = document.getElementById("auditFiles");
-            const files = Array.from(input.files);
-            if (files.length < 1) { alert("Please select at least 1 file (CSV, PDF, or receipt image) to audit."); return; }
-            if (files.length > 10) { alert("Maximum 10 files allowed per batch. You selected " + files.length + " files."); return; }
-            const btn = document.getElementById("uploadAuditBtn");
-            btn.textContent = "Auditing " + files.length + " File(s)...";
-            btn.disabled = true;
-            const fd = new FormData();
-            const entity = document.getElementById("entityInput").value.trim();
-            if (entity) fd.append("company_name", entity);
-            files.forEach(f => fd.append("files", f));
-            try {
-                const res = await fetch("/audit/upload", { method: "POST", body: fd });
-                const data = await res.json();
-                if (!res.ok) { alert(data.detail || "Upload failed"); return; }
-                renderAudit(data);
-            } finally {
-                btn.textContent = "Upload & Audit (1-10 Files)";
-                btn.disabled = false;
-            }
-        }
-        async function runSample() {
-                document.getElementById("opVal").innerText = "Running 7 Audit Controls...";
-                const res = await fetch("/audit/sample", { method: "POST" });
-                const data = await res.json();
+  <table>
+    <thead>
+      <tr>
+        <th style="width:130px;">CONTROL ID</th>
+        <th style="width:120px;">SEVERITY</th>
+        <th style="width:270px;">AUDIT &amp; COMPLIANCE DOMAIN</th>
+        <th style="width:160px;">EXPOSURE (AED)</th>
+        <th>AUDIT FINDING &amp; LEDGER EVIDENCE</th>
+      </tr>
+    </thead>
+    <tbody id="tbody">
+      <tr><td colspan="5" style="text-align:center; color:#64748b; padding:36px; font-size:15px;">Upload 1 to 10 company files above or click <strong>Run Sample Audit</strong> to execute automated UAE FTA compliance, statutory document readiness, and fraud control tests.</td></tr>
+    </tbody>
+  </table>
 
-                document.getElementById("revVal").innerText = "AED " + data.total_revenue_aed.toLocaleString();
-                document.getElementById("expVal").innerText = "AED " + data.total_exposure_aed.toLocaleString();
-                document.getElementById("opVal").innerText = data.memo.audit_opinion;
+  <div class="footer">Compliance Notice: VeriBooks UAE generates an Internal Pre-Audit &amp; Tax Readiness Report for management review. Official statutory financial audits in the UAE must be signed and stamped by a UAE Ministry of Economy-licensed auditor.</div>
+</div>
 
-                document.getElementById("memoBox").style.display = "block";
-                document.getElementById("memoText").innerText = data.memo.executive_summary;
-                const ul = document.getElementById("recList");
-                ul.innerHTML = "";
-                data.memo.top_recommendations.forEach(r => {
-                    const li = document.createElement("li");
-                    li.innerText = r;
-                    ul.appendChild(li);
-                });
+<script>
+function renderAudit(data) {
+  document.getElementById("revVal").textContent = "AED " + Number(data.total_revenue_aed).toLocaleString();
+  document.getElementById("expVal").textContent = "AED " + Number(data.total_exposure_aed).toLocaleString();
+  document.getElementById("opVal").textContent = data.memo.audit_opinion;
+  document.getElementById("memoBox").style.display = "block";
+  document.getElementById("memoText").textContent = data.memo.executive_summary;
+  document.getElementById("recList").innerHTML = data.memo.top_recommendations.map(r => `<li>${r}</li>`).join("");
+  document.getElementById("dlBtn").style.display = "inline-flex";
 
-                const tbody = document.getElementById("findingsBody");
-                tbody.innerHTML = "";
-                data.findings.forEach(f => {
-                    tbody.innerHTML += `
-                        <tr>
-                            <td><b>${f.rule_id}</b></td>
-                            <td><span class="badge ${f.severity}">${f.severity}</span></td>
-                            <td>${f.category}</td>
-                            <td><b>${f.exposure_aed.toLocaleString()}</b></td>
-                            <td>${f.details}</td>
-                        </tr>
-                    `;
-                });
-                document.getElementById("dlBtn").style.display = "inline-block";
-            if (data.statutory_checklist) {
-                document.getElementById("checklistBox").style.display = "block";
-                document.getElementById("readinessBadge").textContent = "Document Completeness: " + (data.readiness_score || 0) + "%";
-                document.getElementById("checklistGrid").innerHTML = data.statutory_checklist.map(item => {
-                    const ok = item.status === "PROVIDED";
-                    const color = ok ? "#10b981" : "#f59e0b";
-                    const icon = ok ? "✓" : "○";
-                    return `<div style="background:#0b1120; border:1px solid #1e293b; border-left:3px solid ${color}; padding:8px 10px; border-radius:6px;">
-                        <div style="font-weight:600; color:#f8fafc;">${icon} ${item.pillar}</div>
-                        <div style="color:#94a3b8; font-size:11.5px; margin-top:2px;">${item.matched_files}</div>
-                    </div>`;
-                }).join("");
-            }
+  if (data.statutory_checklist) {
+    document.getElementById("checklistBox").style.display = "block";
+    document.getElementById("readinessBadge").textContent = "Document Completeness: " + (data.readiness_score || 0) + "%";
+    document.getElementById("checklistGrid").innerHTML = data.statutory_checklist.map(item => {
+      const ok = item.status === "PROVIDED";
+      const color = ok ? "#10b981" : "#f59e0b";
+      const icon = ok ? "✓" : "○";
+      return `<div style="background:#080d1a; border:1px solid #1e293b; border-left:4px solid ${color}; padding:12px 14px; border-radius:8px;">
+        <div style="font-weight:700; font-size:14px; color:#f8fafc;">${icon} ${item.pillar}</div>
+        <div style="color:#94a3b8; font-size:12.5px; margin-top:4px;">${item.matched_files}</div>
+      </div>`;
+    }).join("");
+  }
 
-            }
-        </script>
-    </body>
-    </html>
-    """
+  document.getElementById("tbody").innerHTML = data.findings.map(f => `
+    <tr>
+      <td><strong>${f.rule_id}</strong></td>
+      <td><span class="badge ${f.severity}">${f.severity}</span></td>
+      <td>${f.category}</td>
+      <td><strong>${Number(f.exposure_aed).toLocaleString()}</strong></td>
+      <td>${f.details}</td>
+    </tr>
+  `).join("");
+}
+
+async function runSample() {
+  const btn = document.getElementById("runBtn");
+  btn.textContent = "Scanning...";
+  btn.disabled = true;
+  try {
+    const res = await fetch("/audit/sample", { method: "POST" });
+    const data = await res.json();
+    renderAudit(data);
+  } finally {
+    btn.textContent = "Run Sample Audit";
+    btn.disabled = false;
+  }
+}
+
+async function runCustomUpload() {
+  const input = document.getElementById("auditFiles");
+  const files = Array.from(input.files);
+  if (files.length < 1) { alert("Please select at least 1 file (CSV, PDF, or receipt image) to audit."); return; }
+  if (files.length > 10) { alert("Maximum 10 files allowed per batch. You selected " + files.length + " files."); return; }
+  const btn = document.getElementById("uploadAuditBtn");
+  btn.textContent = "Auditing " + files.length + " File(s)...";
+  btn.disabled = true;
+  const fd = new FormData();
+  const entity = document.getElementById("entityInput").value.trim();
+  if (entity) fd.append("company_name", entity);
+  files.forEach(f => fd.append("files", f));
+  try {
+    const res = await fetch("/audit/upload", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) { alert(data.detail || "Upload failed"); return; }
+    renderAudit(data);
+  } finally {
+    btn.textContent = "Upload & Audit (1–10 Files)";
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>"""
