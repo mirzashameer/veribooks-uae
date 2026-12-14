@@ -1,0 +1,10 @@
+entry_id,date,day_of_week,type,party_name,trn,net_aed,vat_aed,gross_aed,posted_by
+JE-1001,2026-10-03,Saturday,Sales,Al Wasl Retail LLC,100458291000003,185000.0,9250.0,194250.0,Accountant_1
+JE-1002,2026-10-12,Monday,Sales,Emirates Horizon Trading,104199417700003,240000.0,12000.0,252000.0,Accountant_1
+JE-1003,2026-10-15,Thursday,Expense,Deira Office Supplies,100332947900003,4200.0,210.0,4410.0,Accountant_2
+JE-1004,2026-10-18,Sunday,Expense,Gulf Cloud IT Services,100887123400003,12500.0,625.0,13125.0,Accountant_2
+JE-1005,2026-10-20,Tuesday,Expense,Gulf Cloud IT Services,100887123400003,12500.0,625.0,13125.0,Accountant_2
+JE-1006,2026-10-22,Thursday,Expense,Prime Fitout & Maintenance,102991827300003,4700.0,235.0,4935.0,Accountant_2
+JE-1007,2026-10-22,Thursday,Expense,Prime Fitout & Maintenance,102991827300003,4750.0,237.5,4987.5,Accountant_2
+JE-1008,2026-10-25,Sunday,Expense,QuickFix Logistics DXB,MISSING,8000.0,650.0,8650.0,Accountant_1
+JE-1009,2026-10-25,Sunday,Expense,Consultancy Retainer Cash,MISSING,15000.0,0.0,15000.0,Admin_Override
