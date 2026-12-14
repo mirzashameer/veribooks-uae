@@ -3,6 +3,11 @@ import io
 import json
 from datetime import datetime
 import pandas as pd
+import io
+import re
+from typing import List
+from fastapi import UploadFile, File
+from pypdf import PdfReader
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse, Response
 from fpdf import FPDF
@@ -164,6 +169,33 @@ def run_audit_checks(gl_df: pd.DataFrame, bank_df: pd.DataFrame, company_name: s
         "findings": findings,
     }
 
+STATUTORY_PILLARS = [
+    ("1. Corporate & Legal", ["license", "moa", "aoa", "incorporation", "ubo", "ejari", "passport", "emirates_id", "share"]),
+    ("2. Core Accounting & Ledgers", ["trial_balance", "general_ledger", "ledger", "balance_sheet", "pnl", "financial_statement", "journal"]),
+    ("3. Banking & Cash Records", ["bank", "statement", "reconciliation", "enbd", "adib", "mashreq", "wio", "petty_cash"]),
+    ("4. UAE Tax & FTA Compliance", ["trn", "vat", "vat201", "ct201", "corporate_tax", "fta", "qfzp"]),
+    ("5. Sales, Purchases & Assets", ["invoice", "sales", "purchase", "receivable", "payable", "bayan", "customs", "asset", "inventory"]),
+    ("6. Payroll & HR (WPS / MOHRE)", ["wps", "sif", "payroll", "salary", "mohre", "gratuity", "employee"]),
+    ("7. Audit Closing & Confirmations", ["confirmation", "representation", "closing", "audit_letter"])
+]
+
+def evaluate_statutory_readiness(filenames):
+    lower_names = [fn.lower() for fn in filenames]
+    results = []
+    covered = 0
+    for pillar, keywords in STATUTORY_PILLARS:
+        matched = [fn for fn, ln in zip(filenames, lower_names) if any(k in ln for k in keywords)]
+        status = "PROVIDED" if matched else "MISSING"
+        if matched:
+            covered += 1
+        results.append({
+            "pillar": pillar,
+            "status": status,
+            "matched_files": ", ".join(matched) if matched else "Not uploaded in batch"
+        })
+    score = round((covered / len(STATUTORY_PILLARS)) * 100)
+    return results, score
+
 @app.post("/audit/sample")
 def audit_sample_company():
     global LAST_AUDIT_REPORT
@@ -244,6 +276,17 @@ def export_pdf_report():
         pdf.set_x(14)
         pdf.multi_cell(182, 5.2, clean(f"{idx}. {rec}"))
 
+    if r.get("statutory_checklist"):
+        pdf.ln(3)
+        pdf.set_x(14)
+        pdf.set_font("Helvetica", "B", 11.5)
+        pdf.cell(182, 7, clean(f"4. UAE Statutory Audit Document Readiness ({r.get('readiness_score', 0)}% Complete)"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 9)
+        for item in r["statutory_checklist"]:
+            pdf.set_x(14)
+            tag = "[PROVIDED]" if item["status"] == "PROVIDED" else "[MISSING] "
+            pdf.multi_cell(182, 4.8, clean(f"{tag} {item['pillar']} -> {item['matched_files']}"))
+
     pdf.ln(6)
     pdf.set_x(14)
     pdf.set_font("Helvetica", "I", 8.5)
@@ -301,7 +344,7 @@ def dashboard():
                     <div class="sub">Automated Pre-Audit, Fraud Control & UAE FTA Compliance Engine (5% VAT • 9% Corporate Tax)</div>
                 </div>
                 <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-                    <button class="btn" id="runBtn" onclick="runSample()">Run Pre-Audit Scan</button>
+                    <button class="btn" id="runBtn" onclick="runSample()">Run Sample Audit</button>
                     <a id="dlBtn" class="btn btn-green" href="/audit/export-report" style="display:none;">Export Executive PDF Report</a>
                 </div>
             </div>
@@ -318,7 +361,14 @@ def dashboard():
                 <ul id="recList" style="margin:8px 0 0 18px; color:#cbd5e1; font-size:13.5px;"></ul>
             </div>
 
-            <table>
+                    <div id="checklistBox" style="display:none; background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px; margin-bottom:18px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <strong style="color:#38bdf8; font-size:14px;">UAE Statutory Audit Document Readiness (7-Pillar Checklist)</strong>
+                <span id="readinessBadge" style="background:#1e293b; color:#f8fafc; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700;"></span>
+            </div>
+            <div id="checklistGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px; font-size:12.5px;"></div>
+        </div>
+        <table>
                 <thead>
                     <tr>
                         <th>Control ID</th>
@@ -339,7 +389,29 @@ def dashboard():
         </div>
 
         <script>
-            async function runSample() {
+                    async function runCustomUpload() {
+            const input = document.getElementById("auditFiles");
+            const files = Array.from(input.files);
+            if (files.length < 1) { alert("Please select at least 1 file (CSV, PDF, or receipt image) to audit."); return; }
+            if (files.length > 10) { alert("Maximum 10 files allowed per batch. You selected " + files.length + " files."); return; }
+            const btn = document.getElementById("uploadAuditBtn");
+            btn.textContent = "Auditing " + files.length + " File(s)...";
+            btn.disabled = true;
+            const fd = new FormData();
+            const entity = document.getElementById("entityInput").value.trim();
+            if (entity) fd.append("company_name", entity);
+            files.forEach(f => fd.append("files", f));
+            try {
+                const res = await fetch("/audit/upload", { method: "POST", body: fd });
+                const data = await res.json();
+                if (!res.ok) { alert(data.detail || "Upload failed"); return; }
+                renderAudit(data);
+            } finally {
+                btn.textContent = "Upload & Audit (1-10 Files)";
+                btn.disabled = false;
+            }
+        }
+        async function runSample() {
                 document.getElementById("opVal").innerText = "Running 7 Audit Controls...";
                 const res = await fetch("/audit/sample", { method: "POST" });
                 const data = await res.json();
@@ -372,6 +444,20 @@ def dashboard():
                     `;
                 });
                 document.getElementById("dlBtn").style.display = "inline-block";
+            if (data.statutory_checklist) {
+                document.getElementById("checklistBox").style.display = "block";
+                document.getElementById("readinessBadge").textContent = "Document Completeness: " + (data.readiness_score || 0) + "%";
+                document.getElementById("checklistGrid").innerHTML = data.statutory_checklist.map(item => {
+                    const ok = item.status === "PROVIDED";
+                    const color = ok ? "#10b981" : "#f59e0b";
+                    const icon = ok ? "✓" : "○";
+                    return `<div style="background:#0b1120; border:1px solid #1e293b; border-left:3px solid ${color}; padding:8px 10px; border-radius:6px;">
+                        <div style="font-weight:600; color:#f8fafc;">${icon} ${item.pillar}</div>
+                        <div style="color:#94a3b8; font-size:11.5px; margin-top:2px;">${item.matched_files}</div>
+                    </div>`;
+                }).join("");
+            }
+
             }
         </script>
     </body>
